@@ -1,0 +1,351 @@
+name: "Publish chio artifact"
+description: >
+  Reproducible build + SLSA L3 provenance + Sigstore signing + publish for a
+  chio artifact. Bundles the shared Wave 5.5 supply-chain flow so each repo's
+  `release.yml` stays thin.
+
+  Supports three artifact types:
+    - npm      : TypeScript package, publishes to npmjs.org with `npm publish
+                 --provenance`.
+    - docker   : Container image, publishes to GHCR, signed with cosign.
+    - vsix     : VS Code extension, packaged with vsce, signed with cosign
+                 sign-blob, optionally published to the Marketplace.
+
+  The action is intentionally *composite* (not reusable workflow) so each
+  downstream repo can still invoke the SLSA generator reusable workflow at the
+  top level (SLSA L3 requires the generator to be a top-level job, not nested
+  inside a composite).
+
+inputs:
+  artifact-type:
+    description: "npm | docker | vsix"
+    required: true
+  package-name:
+    description: "npm package name (e.g. @chio/bridge) or image/extension id."
+    required: true
+  tag:
+    description: "Release tag. Defaults to github.ref_name."
+    required: false
+    default: ""
+  node-version:
+    description: "Node major version."
+    required: false
+    default: "22"
+  bun-version:
+    description: "Bun version (used for TypeScript builds)."
+    required: false
+    default: "1.3.0"
+  build-command:
+    description: "Shell command that produces the artifact (dist/, image, or vsix)."
+    required: false
+    default: "bun run build"
+  working-directory:
+    description: "Working directory containing the package."
+    required: false
+    default: "."
+  dry-run:
+    description: "If 'true', build + pack but do NOT publish. Still emits provenance."
+    required: false
+    default: "false"
+  # Docker-specific --------------------------------------------------------
+  docker-image:
+    description: "Full image reference (e.g. ghcr.io/owner/chio-openclaw)."
+    required: false
+    default: ""
+  docker-context:
+    description: "Docker build context path."
+    required: false
+    default: "."
+  docker-file:
+    description: "Dockerfile path."
+    required: false
+    default: "Dockerfile"
+  # VSIX-specific ----------------------------------------------------------
+  vsce-publish:
+    description: "If 'true', run `vsce publish` (needs VSCE_PAT). Otherwise only packages the .vsix."
+    required: false
+    default: "false"
+
+outputs:
+  artifact-path:
+    description: "Absolute path to the built artifact (tarball, image ref, or .vsix)."
+    value: ${{ steps.finalize.outputs.artifact-path }}
+  artifact-sha256:
+    description: "Hex sha256 of the built artifact."
+    value: ${{ steps.finalize.outputs.artifact-sha256 }}
+  source-date-epoch:
+    description: "SOURCE_DATE_EPOCH used for the build (seconds since epoch)."
+    value: ${{ steps.source-date.outputs.epoch }}
+
+runs:
+  using: "composite"
+  steps:
+    # -----------------------------------------------------------------------
+    # 0. Resolve tag + SOURCE_DATE_EPOCH
+    # -----------------------------------------------------------------------
+    - name: Resolve tag
+      id: resolve-tag
+      shell: bash
+      run: |
+        set -euo pipefail
+        tag="${{ inputs.tag }}"
+        if [[ -z "$tag" ]]; then
+          tag="${GITHUB_REF_NAME:-}"
+        fi
+        if [[ -z "$tag" ]]; then
+          echo "::error::could not resolve release tag (input tag empty, GITHUB_REF_NAME empty)"
+          exit 1
+        fi
+        echo "tag=$tag" >> "$GITHUB_OUTPUT"
+        echo "Resolved tag: $tag"
+
+    - name: Compute SOURCE_DATE_EPOCH from tag
+      id: source-date
+      shell: bash
+      run: |
+        set -euo pipefail
+        # Prefer the tag's own timestamp for reproducibility. Falls back to
+        # the tagged commit's committer date.
+        tag="${{ steps.resolve-tag.outputs.tag }}"
+        epoch=""
+        if git rev-parse "$tag" >/dev/null 2>&1; then
+          epoch="$(git log -1 --format=%ct "$tag" 2>/dev/null || true)"
+        fi
+        if [[ -z "$epoch" ]]; then
+          epoch="$(git log -1 --format=%ct HEAD)"
+        fi
+        echo "epoch=$epoch" >> "$GITHUB_OUTPUT"
+        echo "SOURCE_DATE_EPOCH=$epoch" >> "$GITHUB_ENV"
+        echo "SOURCE_DATE_EPOCH=$epoch"
+
+    # -----------------------------------------------------------------------
+    # 1. Toolchain (pinned)
+    # -----------------------------------------------------------------------
+    - name: Install Node (pinned)
+      uses: actions/setup-node@v4
+      with:
+        node-version: ${{ inputs.node-version }}
+        registry-url: "https://registry.npmjs.org"
+
+    - name: Install Bun (pinned)
+      if: ${{ inputs.artifact-type != 'docker' }}
+      uses: oven-sh/setup-bun@v2
+      with:
+        bun-version: ${{ inputs.bun-version }}
+
+    # -----------------------------------------------------------------------
+    # 2. Install deps (ignore-scripts for safety). Lockfile required.
+    # -----------------------------------------------------------------------
+    - name: Install dependencies (frozen lockfile, ignore-scripts)
+      if: ${{ inputs.artifact-type != 'docker' }}
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: |
+        set -euo pipefail
+        if [[ -f bun.lock || -f bun.lockb ]]; then
+          bun install --frozen-lockfile --ignore-scripts
+        elif [[ -f package-lock.json || -f npm-shrinkwrap.json ]]; then
+          npm ci --ignore-scripts
+        else
+          echo "::error::No lockfile found in ${{ inputs.working-directory }}"
+          exit 1
+        fi
+
+    # -----------------------------------------------------------------------
+    # 3. Reproducible build
+    # -----------------------------------------------------------------------
+    - name: Build (reproducible)
+      if: ${{ inputs.artifact-type != 'docker' }}
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        SOURCE_DATE_EPOCH: ${{ steps.source-date.outputs.epoch }}
+        # TZ normalises any date stamps that sneak into tsc output.
+        TZ: UTC
+        LC_ALL: C
+      run: |
+        set -euo pipefail
+        rm -rf dist
+        ${{ inputs.build-command }}
+        # Normalise mtimes in dist/ to SOURCE_DATE_EPOCH for byte-identical tarballs.
+        if [[ -d dist ]]; then
+          find dist -exec touch -d "@${SOURCE_DATE_EPOCH}" {} +
+        fi
+
+    # -----------------------------------------------------------------------
+    # 4a. npm path: pack (but DON'T publish here — publish step follows)
+    # -----------------------------------------------------------------------
+    - name: Pack npm tarball
+      if: ${{ inputs.artifact-type == 'npm' }}
+      id: pack-npm
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        SOURCE_DATE_EPOCH: ${{ steps.source-date.outputs.epoch }}
+      run: |
+        set -euo pipefail
+        # npm pack honours SOURCE_DATE_EPOCH for tarball mtimes starting in npm@10.
+        tarball="$(npm pack --json --pack-destination "$RUNNER_TEMP" | \
+          node -e 'let s="";process.stdin.on("data",d=>s+=d);process.stdin.on("end",()=>{const j=JSON.parse(s);process.stdout.write(j[0].filename)})')"
+        path="$RUNNER_TEMP/$tarball"
+        if [[ ! -f "$path" ]]; then
+          echo "::error::expected tarball at $path"
+          exit 1
+        fi
+        sha="$(shasum -a 256 "$path" | awk '{print $1}')"
+        echo "path=$path" >> "$GITHUB_OUTPUT"
+        echo "sha256=$sha" >> "$GITHUB_OUTPUT"
+        echo "sha256: $sha"
+
+    # -----------------------------------------------------------------------
+    # 4b. Docker path: buildx + push with reproducible tarballs
+    # -----------------------------------------------------------------------
+    - name: Set up QEMU
+      if: ${{ inputs.artifact-type == 'docker' }}
+      uses: docker/setup-qemu-action@v3
+
+    - name: Set up Docker Buildx
+      if: ${{ inputs.artifact-type == 'docker' }}
+      uses: docker/setup-buildx-action@v3
+
+    - name: Log in to GHCR
+      if: ${{ inputs.artifact-type == 'docker' && inputs.dry-run != 'true' }}
+      uses: docker/login-action@v3
+      with:
+        registry: ghcr.io
+        username: ${{ github.actor }}
+        password: ${{ env.GITHUB_TOKEN }}
+
+    - name: Build and push image
+      if: ${{ inputs.artifact-type == 'docker' }}
+      id: build-push
+      uses: docker/build-push-action@v6
+      with:
+        context: ${{ inputs.docker-context }}
+        file: ${{ inputs.docker-file }}
+        push: ${{ inputs.dry-run != 'true' }}
+        tags: |
+          ${{ inputs.docker-image }}:${{ steps.resolve-tag.outputs.tag }}
+          ${{ inputs.docker-image }}:latest
+        # Reproducible OCI output.
+        outputs: type=image,name=${{ inputs.docker-image }},rewrite-timestamp=true
+        provenance: mode=max
+        sbom: true
+        build-args: |
+          SOURCE_DATE_EPOCH=${{ steps.source-date.outputs.epoch }}
+      env:
+        BUILDKIT_EXPORT_REPRODUCIBLE: "1"
+
+    # -----------------------------------------------------------------------
+    # 4c. VSIX path
+    # -----------------------------------------------------------------------
+    - name: Package VSIX
+      if: ${{ inputs.artifact-type == 'vsix' }}
+      id: pack-vsix
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        SOURCE_DATE_EPOCH: ${{ steps.source-date.outputs.epoch }}
+      run: |
+        set -euo pipefail
+        npx --yes @vscode/vsce@3 package --no-dependencies --out "$RUNNER_TEMP/chio.vsix"
+        path="$RUNNER_TEMP/chio.vsix"
+        sha="$(shasum -a 256 "$path" | awk '{print $1}')"
+        echo "path=$path" >> "$GITHUB_OUTPUT"
+        echo "sha256=$sha" >> "$GITHUB_OUTPUT"
+        echo "sha256: $sha"
+
+    # -----------------------------------------------------------------------
+    # 5. Finalize outputs
+    # -----------------------------------------------------------------------
+    - name: Finalize outputs
+      id: finalize
+      shell: bash
+      run: |
+        set -euo pipefail
+        case "${{ inputs.artifact-type }}" in
+          npm)
+            p="${{ steps.pack-npm.outputs.path }}"
+            s="${{ steps.pack-npm.outputs.sha256 }}"
+            ;;
+          docker)
+            p="${{ inputs.docker-image }}:${{ steps.resolve-tag.outputs.tag }}"
+            s="${{ steps.build-push.outputs.digest }}"
+            ;;
+          vsix)
+            p="${{ steps.pack-vsix.outputs.path }}"
+            s="${{ steps.pack-vsix.outputs.sha256 }}"
+            ;;
+        esac
+        echo "artifact-path=$p" >> "$GITHUB_OUTPUT"
+        echo "artifact-sha256=$s" >> "$GITHUB_OUTPUT"
+        echo "Artifact: $p"
+        echo "Digest/sha256: $s"
+
+    # -----------------------------------------------------------------------
+    # 6. Publish (gated on dry-run)
+    # -----------------------------------------------------------------------
+    - name: npm publish with provenance (Sigstore)
+      if: ${{ inputs.artifact-type == 'npm' && inputs.dry-run != 'true' }}
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        NODE_AUTH_TOKEN: ${{ env.NPM_TOKEN }}
+      run: |
+        set -euo pipefail
+        # `npm publish --provenance` requires OIDC (id-token: write) on the
+        # calling job. Sigstore signing is wired in automatically by npm.
+        npm publish "${{ steps.pack-npm.outputs.path }}" \
+          --provenance \
+          --access public
+
+    - name: Install cosign
+      if: ${{ (inputs.artifact-type == 'docker' || inputs.artifact-type == 'vsix') && inputs.dry-run != 'true' }}
+      uses: sigstore/cosign-installer@v3
+
+    - name: Cosign sign container image
+      if: ${{ inputs.artifact-type == 'docker' && inputs.dry-run != 'true' }}
+      shell: bash
+      env:
+        COSIGN_EXPERIMENTAL: "1"
+      run: |
+        set -euo pipefail
+        cosign sign --yes \
+          "${{ inputs.docker-image }}@${{ steps.build-push.outputs.digest }}"
+
+    - name: Cosign sign-blob (VSIX)
+      if: ${{ inputs.artifact-type == 'vsix' && inputs.dry-run != 'true' }}
+      shell: bash
+      env:
+        COSIGN_EXPERIMENTAL: "1"
+      run: |
+        set -euo pipefail
+        cosign sign-blob --yes \
+          --output-signature "${{ steps.pack-vsix.outputs.path }}.sig" \
+          --output-certificate "${{ steps.pack-vsix.outputs.path }}.pem" \
+          "${{ steps.pack-vsix.outputs.path }}"
+
+    - name: Publish VSIX to Marketplace
+      if: ${{ inputs.artifact-type == 'vsix' && inputs.vsce-publish == 'true' && inputs.dry-run != 'true' }}
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        VSCE_PAT: ${{ env.VSCE_PAT }}
+      run: |
+        set -euo pipefail
+        npx --yes @vscode/vsce@3 publish \
+          --no-dependencies \
+          --packagePath "${{ steps.pack-vsix.outputs.path }}" \
+          --pat "$VSCE_PAT"
+
+    # -----------------------------------------------------------------------
+    # 7. Upload the artifact (SLSA generator consumes this in the calling workflow)
+    # -----------------------------------------------------------------------
+    - name: Upload artifact for provenance generator
+      if: ${{ inputs.artifact-type != 'docker' }}
+      uses: actions/upload-artifact@v4
+      with:
+        name: chio-artifact-${{ inputs.artifact-type }}
+        path: ${{ steps.finalize.outputs.artifact-path }}
+        if-no-files-found: error
+        retention-days: 7

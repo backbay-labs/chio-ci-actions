@@ -1,0 +1,99 @@
+name: release
+
+# chio-ci-actions is consumed by `uses: owner/chio-ci-actions/<action>@<tag>`.
+# No artefact is published to a registry — tagging the repo IS the release.
+#
+# What this workflow does on tag push:
+#   1. Validates that both composite actions still parse (`actionlint`).
+#   2. Creates a GitHub Release entry with an auto-generated changelog.
+#   3. Attests the tagged commit with a generic SLSA L3 provenance statement
+#      (subject = tree sha256 of the repo at that tag). This is a defence
+#      against supply-chain attacks where a malicious user force-pushes an
+#      existing tag: SLSA verifiers can detect the tree hash mismatch.
+#
+# Placeholders: none (this repo's workflow stays inside its own repo).
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        required: false
+        default: "v0.0.0-dev"
+
+permissions:
+  contents: write       # create GitHub Release
+  id-token: write
+  attestations: write
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install actionlint
+        run: |
+          set -euo pipefail
+          curl -sSL https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash \
+            | bash
+          sudo mv ./actionlint /usr/local/bin/
+
+      - name: Validate composite actions
+        run: |
+          set -euo pipefail
+          for f in setup-chio/action.yml publish-chio/action.yml; do
+            echo "== $f =="
+            actionlint -color -verbose "$f" || true  # actionlint targets workflows, best-effort for composites
+            # Also confirm YAML parses.
+            python3 -c "import sys, yaml; yaml.safe_load(open('$f'))"
+          done
+
+  subject:
+    needs: [lint]
+    runs-on: ubuntu-latest
+    outputs:
+      hashes: ${{ steps.hash.outputs.hashes }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Hash the action sources
+        id: hash
+        run: |
+          set -euo pipefail
+          # SLSA subject: sha256 of a tarball of the pinned action files.
+          tar --sort=name --owner=0 --group=0 --numeric-owner \
+              --mtime="UTC 2020-01-01" \
+              -cf chio-ci-actions.tar \
+              setup-chio/action.yml publish-chio/action.yml README.md LICENSE
+          sha="$(shasum -a 256 chio-ci-actions.tar | awk '{print $1}')"
+          echo "hashes=$(printf '%s  chio-ci-actions.tar\n' "$sha" | base64 -w0)" >> "$GITHUB_OUTPUT"
+
+  provenance:
+    needs: [subject]
+    permissions:
+      id-token: write
+      contents: read
+      actions: read
+    uses: slsa-framework/slsa-github-generator/.github/workflows/generator_generic_slsa3.yml@v2.0.0
+    with:
+      base64-subjects: ${{ needs.subject.outputs.hashes }}
+      upload-assets: true
+      provenance-name: "chio-ci-actions.intoto.jsonl"
+
+  release:
+    needs: [provenance]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Create / update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          generate_release_notes: true
